@@ -1,7 +1,13 @@
-
 import * as Phaser from 'phaser';
 import { RECIPES, LEVEL_REQUIREMENTS } from '@/components/potion_brew/data/recipes';
 import { INGREDIENTS } from '@/components/potion_brew/data/ingredients';
+
+const RARITY_COLORS = {
+  common: '#94a3b8',
+  uncommon: '#10b981',
+  rare: '#38bdf8',
+  legendary: '#f59e0b'
+};
 
 export default class MainGameScene extends Phaser.Scene {
   constructor() {
@@ -9,49 +15,92 @@ export default class MainGameScene extends Phaser.Scene {
     this.currentRecipe = null;
     this.ingredientSequence = [];
     this.cauldron = null;
-    this.ingredientSprites = [];
+    this.cauldronGlow = null;
+    this.cauldronDropZone = null;
+    this.dropZoneGraphics = null;
+    this.dropZoneTween = null;
+
+    this.ingredientCards = [];
     this.draggedIngredient = null;
-    
+
     this.gameState = null;
     this.setGameState = null;
     this.onParticleEffect = null;
-    
+    this.actionsRef = null;
+
     this.availableIngredients = [];
     this.isBrewingComplete = false;
-    this.particleEmitters = [];
-    
-    // Recipe completion tracking
-    this.completedRecipes = new Map();
+    this.isResolving = false;
     this.isGameComplete = false;
-    
-    // UI elements
-    this.quitButton = null;
-    
-    // Consistent sizing constants
+    this.particleEmitters = [];
+
+    // Recipe completion tracking per level
+    this.completedRecipes = new Map();
+
+    // Responsive sizing state
     this.SIZES = {
-      INGREDIENT: { width: 60, height: 60 },
-      CAULDRON: { width: 200, height: 200 },
+      INGREDIENT: { width: 56, height: 56 },
+      CAULDRON: { width: 185, height: 185 },
       EFFECT: { width: 32, height: 32 },
-      PANEL_SPACING: 120,
-      INGREDIENT_HOVER: 1.2
+      INGREDIENT_HOVER: 1.15
     };
   }
 
-  setGameProps({ gameState, setGameState, onParticleEffect }) {
-    this.gameState = gameState;
-    this.setGameState = setGameState;
-    this.onParticleEffect = onParticleEffect;
+  bindActionsRef() {
+    if (this.actionsRef) {
+      this.actionsRef.current = {
+        undoLast: () => this.undoLast(),
+        resetCauldron: () => this.resetCauldron(),
+        highlightHint: () => this.highlightHint(),
+        togglePause: () => this.togglePause(),
+        restartGame: () => this.restartGame(),
+        quitGame: () => this.quitGame()
+      };
+    }
   }
 
-
-  updateGameState({ gameState, setGameState, onParticleEffect }) {
-    const previousLevel = this.gameState?.currentLevel;
-    
+  setGameProps({ gameState, setGameState, onParticleEffect, actionsRef }) {
     this.gameState = gameState;
     this.setGameState = setGameState;
     this.onParticleEffect = onParticleEffect;
+    this.actionsRef = actionsRef;
 
-    if (previousLevel && previousLevel !== gameState.currentLevel) {
+    this.bindActionsRef();
+
+    if (this.sound) {
+      this.sound.mute = Boolean(gameState?.isMuted);
+    }
+
+    if (this.sys?.isActive() && this.availableIngredients.length === 0 && this.cauldron) {
+      this.setupIngredientPanels();
+      this.setupCurrentRecipe();
+    }
+  }
+
+  updateGameState({ gameState, setGameState, onParticleEffect, actionsRef }) {
+    const previousLevel = this.gameState?.currentLevel;
+
+    this.gameState = gameState;
+    this.setGameState = setGameState;
+    this.onParticleEffect = onParticleEffect;
+    if (actionsRef) {
+      this.actionsRef = actionsRef;
+    }
+
+    this.bindActionsRef();
+
+    if (this.sound) {
+      this.sound.mute = Boolean(gameState?.isMuted);
+    }
+
+    // Sync pause/resume with React gamePhase
+    if (gameState?.gamePhase === 'paused' && !this.scene.isPaused() && !this.isGameComplete) {
+      this.scene.pause();
+    } else if (gameState?.gamePhase === 'playing' && this.scene.isPaused()) {
+      this.scene.resume();
+    }
+
+    if (previousLevel && gameState?.currentLevel && previousLevel !== gameState.currentLevel) {
       this.handleLevelChange();
     }
   }
@@ -65,24 +114,20 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   preload() {
-    // Load all ingredient images
     Object.keys(INGREDIENTS).forEach(key => {
       this.load.image(key, INGREDIENTS[key].image);
     });
-    
-    // Load game assets
+
     this.load.image('cauldron', '/potion_brew/images/cauldron/cauldron_main.png');
     this.load.image('cauldron_glow', '/potion_brew/images/cauldron/cauldron_glow.png');
     this.load.image('ingredient_panel', '/potion_brew/images/ui/ingredient_panel.png');
     this.load.image('recipe_scroll', '/potion_brew/images/ui/recipe_scroll.png');
-    
-    // Load particle effects
+
     this.load.image('spark', '/potion_brew/images/effects/spark.png');
     this.load.image('bubble', '/potion_brew/images/effects/bubble.png');
     this.load.image('magic_swirl', '/potion_brew/images/effects/magic_swirl.png');
     this.load.image('star_particle', '/potion_brew/images/effects/star.png');
 
-    // Load audio files
     this.load.audio('ingredient_drop', '/audio/ingredient_drop.mp3');
     this.load.audio('brewing_sound', '/audio/brewing.mp3');
     this.load.audio('success_sound', '/audio/success.mp3');
@@ -91,165 +136,63 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   create() {
-    // Initialize recipe tracking
+    this.isGameComplete = false;
+    this.isResolving = false;
+    this.isBrewingComplete = false;
+    this.draggedIngredient = null;
+
+    this.input.dragDistanceThreshold = 10;
+
     this.initializeRecipeTracking();
-    
-    // Initialize game elements
+    this.bindActionsRef();
+
     this.setupCauldron();
     this.setupIngredientPanels();
     this.setupCurrentRecipe();
     this.setupDragAndDrop();
     this.setupParticleEffects();
     this.setupAudio();
-    this.setupUI(); // Add UI setup
-    
-    // Setup input handlers
     this.setupInputHandlers();
-    
-    // Handle responsive design
+
     this.scale.on('resize', this.handleResize, this);
   }
 
-  setupUI() {
-    this.quitButton = this.add.text(this.cameras.main.width / 2, 50, '❌ Quit Game', {
-      fontSize: '16px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#ffffff',
-      backgroundColor: '#dc3545',
-      padding: { x: 12, y: 8 },
-      align: 'center'
-    })
-    .setOrigin(0, 0)
-    .setInteractive({ useHandCursor: true })
-    .setDepth(1000)
-    .on('pointerover', () => {
-      this.quitButton.setStyle({ backgroundColor: '#c82333' });
-      this.quitButton.setScale(1.05);
-    })
-    .on('pointerout', () => {
-      this.quitButton.setStyle({ backgroundColor: '#dc3545' });
-      this.quitButton.setScale(1);
-    })
-    .on('pointerdown', () => {
-      this.showQuitConfirmation();
-    });
+  getLayoutMetrics() {
+    const width = this.cameras.main.width;
+    const height = this.cameras.main.height;
+    const isMobile = width < 768;
+    const isTablet = width >= 768 && width < 1024;
 
-   
-  }
+    const topSafe = isMobile ? 170 : 150;
+    const bottomSafe = 84;
+    const playHeight = Math.max(240, height - topSafe - bottomSafe);
 
-  showQuitConfirmation() {
+    const cauldronSize = isMobile
+      ? Math.min(140, playHeight * 0.34)
+      : isTablet
+      ? Math.min(168, playHeight * 0.36)
+      : Math.min(190, playHeight * 0.38);
 
-    const overlay = this.add.rectangle(
-      this.cameras.main.width / 2,
-      this.cameras.main.height / 2,
-      this.cameras.main.width,
-      this.cameras.main.height,
-      0x000000,
-      0.7
-    ).setOrigin(0.5).setDepth(2000);
+    const cauldronX = width / 2;
+    const cauldronY = topSafe + Math.max(cauldronSize * 0.55, playHeight * 0.30);
 
-    const dialogBg = this.add.rectangle(
-      this.cameras.main.width / 2,
-      this.cameras.main.height / 2,
-      400,
-      250,
-      0x2c2c54,
-      0.95
-    ).setOrigin(0.5).setDepth(2001).setStrokeStyle(3, 0xffd700);
-
-    const dialogTitle = this.add.text(
-      this.cameras.main.width / 2,
-      this.cameras.main.height / 2 - 60,
-      '🚪 Quit Game?',
-      {
-        fontSize: '24px',
-        fontFamily: 'Arial, sans-serif',
-        fill: '#ffd700',
-        stroke: '#000000',
-        strokeThickness: 2,
-        align: 'center'
-      }
-    ).setOrigin(0.5).setDepth(2002);
-
-    // Dialog message
-    const dialogMessage = this.add.text(
-      this.cameras.main.width / 2,
-      this.cameras.main.height / 2 - 10,
-      'Are you sure you want to quit?\nYour progress will be lost.',
-      {
-        fontSize: '16px',
-        fontFamily: 'Arial, sans-serif',
-        fill: '#ffffff',
-        align: 'center',
-        lineSpacing: 5
-      }
-    ).setOrigin(0.5).setDepth(2002);
-
-    const yesButton = this.add.text(
-      this.cameras.main.width / 2 - 80,
-      this.cameras.main.height / 2 + 60,
-      '✓ Yes, Quit',
-      {
-        fontSize: '16px',
-        fontFamily: 'Arial, sans-serif',
-        fill: '#ffffff',
-        backgroundColor: '#dc3545',
-        padding: { x: 15, y: 10 }
-      }
-    ).setOrigin(0.5).setDepth(2002)
-    .setInteractive({ useHandCursor: true })
-    .on('pointerover', () => {
-      yesButton.setStyle({ backgroundColor: '#c82333' });
-    })
-    .on('pointerout', () => {
-      yesButton.setStyle({ backgroundColor: '#dc3545' });
-    })
-    .on('pointerdown', () => {
-      this.quitGame();
-    });
-
-
-    const noButton = this.add.text(
-      this.cameras.main.width / 2 + 80,
-      this.cameras.main.height / 2 + 60,
-      '✗ Cancel',
-      {
-        fontSize: '16px',
-        fontFamily: 'Arial, sans-serif',
-        fill: '#ffffff',
-        backgroundColor: '#28a745',
-        padding: { x: 15, y: 10 }
-      }
-    ).setOrigin(0.5).setDepth(2002)
-    .setInteractive({ useHandCursor: true })
-    .on('pointerover', () => {
-      noButton.setStyle({ backgroundColor: '#218838' });
-    })
-    .on('pointerout', () => {
-      noButton.setStyle({ backgroundColor: '#28a745' });
-    })
-    .on('pointerdown', () => {
-
-      overlay.destroy();
-      dialogBg.destroy();
-      dialogTitle.destroy();
-      dialogMessage.destroy();
-      yesButton.destroy();
-      noButton.destroy();
-    });
-
-    this.quitDialog = {
-      overlay,
-      dialogBg,
-      dialogTitle,
-      dialogMessage,
-      yesButton,
-      noButton
+    return {
+      width,
+      height,
+      isMobile,
+      isTablet,
+      topSafe,
+      bottomSafe,
+      playHeight,
+      cauldronSize,
+      cauldronX,
+      cauldronY
     };
   }
 
   quitGame() {
     this.isGameComplete = true;
+    this.isResolving = false;
     this.input.enabled = false;
 
     this.particleEmitters.forEach(emitter => {
@@ -259,17 +202,22 @@ export default class MainGameScene extends Phaser.Scene {
     });
     this.particleEmitters = [];
 
-
     this.tweens.killAll();
 
     if (this.setGameState) {
       this.setGameState(prev => ({
         ...prev,
-        gamePhase: 'menu', 
+        gamePhase: 'menu',
         currentLevel: 1,
         score: 0,
+        streak: 0,
+        potionsBrewed: 0,
+        failedBrews: 0,
         currentRecipe: null,
-        brewingSequence: []
+        brewingSequence: [],
+        completedRecipes: { 1: [], 2: [], 3: [], 4: [] },
+        showQuitModal: false,
+        lastEvent: null
       }));
     }
 
@@ -277,32 +225,44 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   togglePause() {
-    if (this.scene.isPaused()) {
-      this.scene.resume();
-      this.pauseButton.setText('⏸️ Pause');
+    if (this.isGameComplete) return;
+
+    const isCurrentlyPaused = this.scene.isPaused() || this.gameState?.gamePhase === 'paused';
+
+    if (isCurrentlyPaused) {
+      if (this.scene.isPaused()) {
+        this.scene.resume();
+      }
+      if (this.setGameState) {
+        this.setGameState(prev => ({ ...prev, gamePhase: 'playing' }));
+      }
     } else {
-      this.scene.pause();
-      this.pauseButton.setText('▶️ Resume');
+      if (!this.scene.isPaused()) {
+        this.scene.pause();
+      }
+      if (this.setGameState) {
+        this.setGameState(prev => ({ ...prev, gamePhase: 'paused' }));
+      }
     }
   }
 
   scaleToFit(sprite, maxWidth, maxHeight, padding = 0) {
-    const availableWidth = maxWidth - (padding * 2);
-    const availableHeight = maxHeight - (padding * 2);
-    
+    const availableWidth = Math.max(10, maxWidth - padding * 2);
+    const availableHeight = Math.max(10, maxHeight - padding * 2);
+
     const scaleX = availableWidth / sprite.width;
     const scaleY = availableHeight / sprite.height;
     const scale = Math.min(scaleX, scaleY);
-    
+
     sprite.setScale(scale);
     sprite.setOrigin(0.5, 0.5);
-    
+
     return scale;
   }
 
   smartScale(sprite, type = 'ingredient', context = 'normal') {
     let targetSize = this.SIZES.INGREDIENT;
-    
+
     switch (type) {
       case 'cauldron':
         targetSize = this.SIZES.CAULDRON;
@@ -315,67 +275,98 @@ export default class MainGameScene extends Phaser.Scene {
         targetSize = this.SIZES.INGREDIENT;
         break;
     }
-    
+
     if (context === 'hover') {
       targetSize = {
         width: targetSize.width * this.SIZES.INGREDIENT_HOVER,
         height: targetSize.height * this.SIZES.INGREDIENT_HOVER
       };
     }
-    
+
     return this.scaleToFit(sprite, targetSize.width, targetSize.height, 4);
   }
 
   setupCauldron() {
-    const centerX = this.cameras.main.width / 2;
-    const centerY = this.cameras.main.height / 2 + 50;
-    
-    this.cauldron = this.add.image(centerX, centerY, 'cauldron')
-      .setInteractive(new Phaser.Geom.Circle(0, 0, 100), Phaser.Geom.Circle.Contains);
-    
+    const { cauldronX, cauldronY, cauldronSize } = this.getLayoutMetrics();
+    this.SIZES.CAULDRON = { width: cauldronSize, height: cauldronSize };
+
+    this.cauldron = this.add.image(cauldronX, cauldronY, 'cauldron')
+      .setDepth(10);
+
     this.smartScale(this.cauldron, 'cauldron');
-    
-    this.cauldronGlow = this.add.image(centerX, centerY, 'cauldron_glow')
+
+    this.cauldronGlow = this.add.image(cauldronX, cauldronY, 'cauldron_glow')
       .setAlpha(0)
-      .setBlendMode(Phaser.BlendModes.ADD);
-    
+      .setBlendMode(Phaser.BlendModes.ADD)
+      .setDepth(11);
+
     this.cauldronGlow.setScale(this.cauldron.scaleX);
-    
-    this.cauldronDropZone = this.add.zone(centerX, centerY, 200, 200)
-      .setRectangleDropZone(200, 200);
-    
-    this.dropZoneGraphics = this.add.graphics();
-    
-    this.brewingText = this.add.text(centerX, centerY + 120, '', {
-      fontSize: '16px',
-      fill: '#ffffff',
-      backgroundColor: 'rgba(0, 0, 0, 0.7)',
-      padding: { x: 10, y: 5 },
-      align: 'center'
-    }).setOrigin(0.5).setVisible(false);
+
+    const dropSize = Math.round(cauldronSize * 1.15);
+    this.cauldronDropZone = this.add.zone(cauldronX, cauldronY, dropSize, dropSize)
+      .setRectangleDropZone(dropSize, dropSize);
+
+    this.dropZoneGraphics = this.add.graphics()
+      .setPosition(cauldronX, cauldronY)
+      .setDepth(9);
+  }
+
+  clearIngredientCards() {
+    this.ingredientCards.forEach(card => {
+      card.hintRing?.destroy();
+      card.glowGraphics?.destroy();
+      card.bgGraphics?.destroy();
+      card.rarityDot?.destroy();
+      card.nameText?.destroy();
+      card.sprite?.destroy();
+    });
+    this.ingredientCards = [];
   }
 
   setupIngredientPanels() {
     if (!this.gameState || this.isGameComplete) return;
-    
-    const currentLevelRecipes = RECIPES[this.gameState.currentLevel];
-    const availableIngredients = new Set();
-    
+
+    const currentLevelRecipes = RECIPES[this.gameState.currentLevel] || RECIPES[1];
+    const availableSet = new Set();
     currentLevelRecipes.forEach(recipe => {
-      recipe.ingredients.forEach(ingredient => {
-        availableIngredients.add(ingredient);
-      });
+      recipe.ingredients.forEach(ingredient => availableSet.add(ingredient));
     });
-    
-    this.availableIngredients = Array.from(availableIngredients);
-    
-    this.ingredientSprites.forEach(sprite => sprite.destroy());
-    this.ingredientSprites = [];
-    
-    const panelStartX = 100;
-    const panelStartY = 150;
-    const maxPerRow = Math.floor((this.cameras.main.width - 200) / this.SIZES.PANEL_SPACING);
-    
+
+    this.availableIngredients = Array.from(availableSet);
+    this.clearIngredientCards();
+
+    const { width, height, isMobile, isTablet, cauldronY, cauldronSize, bottomSafe } = this.getLayoutMetrics();
+    const count = this.availableIngredients.length;
+    if (count === 0) return;
+
+    const maxPerRow = isMobile
+      ? Math.min(count === 4 ? 4 : 3, count)
+      : isTablet
+      ? Math.min(4, count)
+      : Math.min(5, count);
+
+    const rows = Math.ceil(count / maxPerRow);
+
+    const shelfTop = cauldronY + cauldronSize * 0.52 + (isMobile ? 16 : 24);
+    const shelfBottom = height - bottomSafe - 12;
+    const shelfAvailH = Math.max(110, shelfBottom - shelfTop);
+    const shelfAvailW = Math.max(240, width - (isMobile ? 28 : 80));
+
+    const gapX = isMobile ? 10 : 18;
+    const gapY = isMobile ? 10 : 14;
+
+    const maxCardW = isMobile ? 96 : 112;
+    const maxCardH = isMobile ? 92 : 108;
+
+    const cardW = Math.min(maxCardW, Math.floor((shelfAvailW - gapX * (maxPerRow - 1)) / maxPerRow));
+    const cardH = Math.min(maxCardH, Math.floor((shelfAvailH - gapY * (rows - 1)) / rows));
+
+    const iconSize = Math.max(36, Math.min(58, Math.floor(Math.min(cardW * 0.58, cardH * 0.52))));
+    this.SIZES.INGREDIENT = { width: iconSize, height: iconSize };
+
+    const totalShelfH = rows * cardH + (rows - 1) * gapY;
+    const startY = shelfTop + Math.max(0, (shelfAvailH - totalShelfH) / 2) + cardH / 2;
+
     this.availableIngredients.forEach((ingredientKey, index) => {
       const ingredientData = INGREDIENTS[ingredientKey];
       if (!ingredientData) {
@@ -385,84 +376,146 @@ export default class MainGameScene extends Phaser.Scene {
 
       const row = Math.floor(index / maxPerRow);
       const col = index % maxPerRow;
-      const x = panelStartX + col * this.SIZES.PANEL_SPACING;
-      const y = panelStartY + row * this.SIZES.PANEL_SPACING;
-      
-      const container = this.add.rectangle(x, y, 
-        this.SIZES.INGREDIENT.width + 10, 
-        this.SIZES.INGREDIENT.height + 10, 
-        0x000000, 0.3
-      ).setStrokeStyle(2, 0x444444);
-      
-      const ingredient = this.add.image(x, y, ingredientKey)
-        .setInteractive({ draggable: true })
+      const itemsInRow = row === rows - 1 ? count - row * maxPerRow : maxPerRow;
+      const rowWidth = itemsInRow * cardW + (itemsInRow - 1) * gapX;
+      const rowStartX = width / 2 - rowWidth / 2 + cardW / 2;
+
+      const x = rowStartX + col * (cardW + gapX);
+      const y = startY + row * (cardH + gapY);
+
+      const rarityHex = RARITY_COLORS[ingredientData.rarity] || RARITY_COLORS.common;
+      const rarityColor = Phaser.Display.Color.HexStringToColor(rarityHex).color;
+
+      const radius = 14;
+
+      const glowGraphics = this.add.graphics().setDepth(4);
+      glowGraphics.lineStyle(5, rarityColor, 0.18);
+      glowGraphics.strokeRoundedRect(x - cardW / 2 - 2, y - cardH / 2 - 2, cardW + 4, cardH + 4, radius + 2);
+
+      const bgGraphics = this.add.graphics().setDepth(5);
+      const drawCardBg = (hovered = false) => {
+        bgGraphics.clear();
+        bgGraphics.fillStyle(hovered ? 0x09242e : 0x05181f, hovered ? 0.94 : 0.86);
+        bgGraphics.fillRoundedRect(x - cardW / 2, y - cardH / 2, cardW, cardH, radius);
+        bgGraphics.lineStyle(hovered ? 2.5 : 1.75, hovered ? 0x2dd4bf : rarityColor, hovered ? 1 : 0.85);
+        bgGraphics.strokeRoundedRect(x - cardW / 2, y - cardH / 2, cardW, cardH, radius);
+      };
+      drawCardBg(false);
+
+      const rarityDot = this.add.circle(
+        x + cardW / 2 - 11,
+        y - cardH / 2 + 11,
+        4.5,
+        rarityColor,
+        0.95
+      ).setDepth(6);
+
+      const spriteY = y - cardH * 0.11;
+      const sprite = this.add.image(x, spriteY, ingredientKey)
+        .setDepth(7)
+        .setInteractive({ draggable: true, useHandCursor: true })
         .setData('ingredientType', ingredientKey)
         .setData('originalX', x)
-        .setData('originalY', y)
-        .setData('container', container);
-      
-      const originalScale = this.smartScale(ingredient, 'ingredient');
-      ingredient.setData('originalScale', originalScale);
-      
-      ingredient.on('pointerover', () => {
-        this.smartScale(ingredient, 'ingredient', 'hover');
-        container.setStrokeStyle(3, 0x00ff00);
-        this.tweens.add({
-          targets: container,
-          alpha: 0.5,
-          duration: 200
-        });
-      });
-      
-      ingredient.on('pointerout', () => {
-        ingredient.setScale(ingredient.getData('originalScale'));
-        container.setStrokeStyle(2, 0x444444);
-        this.tweens.add({
-          targets: container,
-          alpha: 0.3,
-          duration: 200
-        });
-      });
-      
-      const nameText = this.add.text(x, y + 50, ingredientData.name, {
-        fontSize: '12px',
-        fill: '#ffffff',
+        .setData('originalY', spriteY)
+        .setData('downX', x)
+        .setData('downY', spriteY);
+
+      const originalScale = this.smartScale(sprite, 'ingredient');
+      sprite.setData('originalScale', originalScale);
+
+      const nameText = this.add.text(x, y + cardH * 0.32, ingredientData.name, {
+        fontSize: isMobile ? '11px' : '12px',
+        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        fontStyle: '600',
+        color: '#ecfeff',
         align: 'center',
-        backgroundColor: 'rgba(0, 0, 0, 0.7)',
-        padding: { x: 5, y: 2 },
-        wordWrap: { width: 80, useAdvancedWrap: true },
-        stroke: '#880808',
-        strokeThickness: 3,
-      }).setOrigin(0.5);
-      
-      const rarityColors = {
-        common: '#ffffff',
-        uncommon: '#00ff00',
-        rare: '#0080ff',
-        legendary: '#ff8000'
-      };
-      
-      const rarityIndicator = this.add.circle(
-        x + (this.SIZES.INGREDIENT.width / 2) - 5, 
-        y - (this.SIZES.INGREDIENT.height / 2) + 5, 
-        6, 
-        Phaser.Display.Color.HexStringToColor(rarityColors[ingredientData.rarity]).color
-      ).setStrokeStyle(2, 0x000000);
-      
-      this.ingredientSprites.push(ingredient, nameText, rarityIndicator, container);
+        wordWrap: { width: cardW - 12, useAdvancedWrap: true },
+        shadow: {
+          offsetX: 0,
+          offsetY: 1,
+          color: '#031014',
+          blur: 3,
+          fill: true
+        }
+      }).setOrigin(0.5).setDepth(6);
+
+      sprite.on('pointerover', () => {
+        if (this.draggedIngredient || this.isGameComplete) return;
+        drawCardBg(true);
+        this.tweens.killTweensOf(sprite);
+        this.tweens.add({
+          targets: sprite,
+          scale: originalScale * this.SIZES.INGREDIENT_HOVER,
+          y: spriteY - 4,
+          duration: 140,
+          ease: 'Back.easeOut'
+        });
+      });
+
+      sprite.on('pointerout', () => {
+        if (this.draggedIngredient === sprite) return;
+        drawCardBg(false);
+        this.tweens.killTweensOf(sprite);
+        this.tweens.add({
+          targets: sprite,
+          scale: originalScale,
+          y: spriteY,
+          duration: 140,
+          ease: 'Sine.easeOut'
+        });
+      });
+
+      sprite.on('pointerdown', (pointer) => {
+        sprite.setData('downX', pointer.x);
+        sprite.setData('downY', pointer.y);
+      });
+
+      sprite.on('pointerup', (pointer) => {
+        if (
+          this.draggedIngredient ||
+          this.isGameComplete ||
+          this.isResolving ||
+          this.isBrewingComplete ||
+          this.gameState?.gamePhase !== 'playing' ||
+          this.gameState?.showQuitModal
+        ) {
+          return;
+        }
+        const downX = sprite.getData('downX');
+        const downY = sprite.getData('downY');
+        const dist = Phaser.Math.Distance.Between(downX, downY, pointer.x, pointer.y);
+        if (dist < 10) {
+          this.flyAndAddIngredient(sprite, ingredientKey);
+        }
+      });
+
+      this.ingredientCards.push({
+        key: ingredientKey,
+        x,
+        y,
+        cardW,
+        cardH,
+        rarityColor,
+        glowGraphics,
+        bgGraphics,
+        rarityDot,
+        sprite,
+        nameText
+      });
     });
   }
 
   setupCurrentRecipe() {
     if (!this.gameState || this.isGameComplete) return;
-    
-    const recipes = RECIPES[this.gameState.currentLevel];
-    const completedInLevel = this.completedRecipes.get(this.gameState.currentLevel) || new Set();
-    
+
+    const currentLevel = this.gameState.currentLevel || 1;
+    const recipes = RECIPES[currentLevel] || RECIPES[1];
+    const completedInLevel = this.completedRecipes.get(currentLevel) || new Set();
+
     const remainingRecipes = recipes.filter(recipe => !completedInLevel.has(recipe.name));
-    
+
     if (remainingRecipes.length === 0) {
-      if (this.gameState.currentLevel === 4) {
+      if (currentLevel === 4) {
         this.endGame();
         return;
       } else {
@@ -470,22 +523,17 @@ export default class MainGameScene extends Phaser.Scene {
         return;
       }
     }
-    
+
     if (!this.currentRecipe || !remainingRecipes.find(r => r.name === this.currentRecipe.name)) {
       this.currentRecipe = remainingRecipes[Math.floor(Math.random() * remainingRecipes.length)];
     }
-    
-    if (this.brewingText) {
-      const progressText = this.ingredientSequence.length > 0 
-        ? `\nProgress: ${this.ingredientSequence.join(' → ')}`
-        : '';
-      
-      const completionText = `\nCompleted: ${completedInLevel.size}/${recipes.length} recipes`;
-      
-      this.brewingText.setText(
-        `🧪 ${this.currentRecipe.name}\n` +
-        `Required: ${this.currentRecipe.ingredients.join(' → ')}${progressText}${completionText}`
-      ).setVisible(true);
+
+    if (this.setGameState && this.gameState?.currentRecipe?.name !== this.currentRecipe?.name) {
+      this.setGameState(prev => ({
+        ...prev,
+        currentRecipe: this.currentRecipe,
+        brewingSequence: [...this.ingredientSequence]
+      }));
     }
   }
 
@@ -500,29 +548,44 @@ export default class MainGameScene extends Phaser.Scene {
 
   setupDragAndDrop() {
     this.input.on('dragstart', (pointer, gameObject) => {
-      if (!gameObject.getData || this.isGameComplete) return;
-      
+      if (
+        !gameObject.getData ||
+        this.isGameComplete ||
+        this.isResolving ||
+        this.gameState?.gamePhase !== 'playing' ||
+        this.gameState?.showQuitModal
+      ) {
+        return;
+      }
+
       this.draggedIngredient = gameObject;
-      gameObject.setTint(0x00ff00);
+      this.children.bringToTop(gameObject);
+      this.tweens.killTweensOf(gameObject);
       this.smartScale(gameObject, 'ingredient', 'hover');
       this.showDropZone(true);
-      
+
       if (this.sounds?.ingredient_drop) {
         this.sounds.ingredient_drop.play();
       }
     });
 
     this.input.on('drag', (pointer, gameObject, dragX, dragY) => {
-      if (this.isGameComplete) return;
+      if (this.isGameComplete || this.draggedIngredient !== gameObject) return;
       gameObject.x = dragX;
       gameObject.y = dragY;
     });
 
     this.input.on('drop', (pointer, gameObject, dropZone) => {
-      if (dropZone === this.cauldronDropZone && !this.isGameComplete) {
+      if (
+        dropZone === this.cauldronDropZone &&
+        !this.isGameComplete &&
+        !this.isResolving &&
+        !this.isBrewingComplete &&
+        this.draggedIngredient === gameObject
+      ) {
         const ingredientType = gameObject.getData('ingredientType');
-        this.addIngredientToCauldron(ingredientType);
         this.createFallingIngredient(gameObject, ingredientType);
+        this.addIngredientToCauldron(ingredientType);
         gameObject.setPosition(
           gameObject.getData('originalX'),
           gameObject.getData('originalY')
@@ -537,44 +600,81 @@ export default class MainGameScene extends Phaser.Scene {
         if (originalScale) {
           gameObject.setScale(originalScale);
         }
-        
+
         if (!dropped) {
-          gameObject.setPosition(
-            gameObject.getData('originalX'),
-            gameObject.getData('originalY')
-          );
+          this.tweens.add({
+            targets: gameObject,
+            x: gameObject.getData('originalX'),
+            y: gameObject.getData('originalY'),
+            duration: 180,
+            ease: 'Back.easeOut'
+          });
         }
       }
-      
+
       this.showDropZone(false);
       this.draggedIngredient = null;
     });
   }
 
   showDropZone(visible) {
+    if (this.dropZoneTween) {
+      this.dropZoneTween.stop();
+      this.dropZoneTween = null;
+    }
     this.dropZoneGraphics.clear();
-    if (visible && !this.isGameComplete) {
-      this.dropZoneGraphics.lineStyle(3, 0x00ff00, 0.8);
-      this.dropZoneGraphics.strokeRect(
-        this.cauldron.x - 100, 
-        this.cauldron.y - 100, 
-        200, 200
-      );
+
+    if (visible && !this.isGameComplete && this.cauldron) {
+      const hex = this.currentRecipe?.color || '#2dd4bf';
+      const ringColor = Phaser.Display.Color.HexStringToColor(hex).color;
+      const radius = this.SIZES.CAULDRON.width * 0.58;
+
+      this.dropZoneGraphics.setPosition(this.cauldron.x, this.cauldron.y);
+      this.dropZoneGraphics.setScale(1);
+      this.dropZoneGraphics.setAlpha(1);
+
+      this.dropZoneGraphics.lineStyle(6, ringColor, 0.2);
+      this.dropZoneGraphics.strokeCircle(0, 0, radius + 6);
+
+      this.dropZoneGraphics.lineStyle(2.5, ringColor, 0.85);
+      this.dropZoneGraphics.strokeCircle(0, 0, radius);
+
+      this.dropZoneGraphics.lineStyle(1.5, 0x2dd4bf, 0.45);
+      this.dropZoneGraphics.strokeCircle(0, 0, radius - 8);
+
+      this.dropZoneTween = this.tweens.add({
+        targets: this.dropZoneGraphics,
+        scale: { from: 0.96, to: 1.06 },
+        alpha: { from: 0.7, to: 1 },
+        duration: 650,
+        yoyo: true,
+        repeat: -1,
+        ease: 'Sine.easeInOut'
+      });
     }
   }
 
-  createFallingIngredient(originalSprite, ingredientType) {
-    const fallingSprite = this.add.image(originalSprite.x, originalSprite.y, ingredientType);
+  flyAndAddIngredient(originalSprite, ingredientType) {
+    if (this.sounds?.ingredient_drop) {
+      this.sounds.ingredient_drop.play();
+    }
+    this.createFallingIngredient(originalSprite, ingredientType, 320);
+    this.addIngredientToCauldron(ingredientType);
+  }
+
+  createFallingIngredient(originalSprite, ingredientType, duration = 420) {
+    const fallingSprite = this.add.image(originalSprite.x, originalSprite.y, ingredientType)
+      .setDepth(20);
     this.smartScale(fallingSprite, 'ingredient');
-    
+
     this.tweens.add({
       targets: fallingSprite,
       x: this.cauldron.x,
-      y: this.cauldron.y,
-      scale: fallingSprite.scaleX * 0.5,
-      alpha: 0.5,
-      duration: 500,
-      ease: 'Power2',
+      y: this.cauldron.y - 10,
+      scale: fallingSprite.scaleX * 0.45,
+      alpha: 0.2,
+      duration,
+      ease: 'Cubic.easeIn',
       onComplete: () => {
         fallingSprite.destroy();
       }
@@ -582,79 +682,155 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   addIngredientToCauldron(ingredientType) {
-    if (this.isGameComplete) return;
-    
+    if (this.isGameComplete || this.isResolving || this.isBrewingComplete || !this.currentRecipe) return;
+    if (this.ingredientSequence.length >= this.currentRecipe.ingredients.length) return;
+
     this.ingredientSequence.push(ingredientType);
     this.createBrewingEffect();
     this.updateCauldronState();
-    this.setupCurrentRecipe();
-    
+
+    if (this.setGameState) {
+      this.setGameState(prev => ({
+        ...prev,
+        brewingSequence: [...this.ingredientSequence]
+      }));
+    }
+
     if (this.sounds?.brewing_sound) {
       this.sounds.brewing_sound.play();
     }
-    
+
     if (this.ingredientSequence.length === this.currentRecipe.ingredients.length) {
-      this.time.delayedCall(1000, () => {
+      this.isResolving = true;
+      this.time.delayedCall(650, () => {
         this.checkRecipeCompletion();
       });
     }
   }
 
+  undoLast() {
+    if (
+      this.isGameComplete ||
+      this.isResolving ||
+      this.isBrewingComplete ||
+      this.ingredientSequence.length === 0
+    ) {
+      return;
+    }
+
+    this.ingredientSequence.pop();
+    this.updateCauldronState();
+
+    if (this.setGameState) {
+      this.setGameState(prev => ({
+        ...prev,
+        brewingSequence: [...this.ingredientSequence]
+      }));
+    }
+  }
+
+  highlightHint() {
+    if (this.isGameComplete || this.isResolving || !this.currentRecipe) return;
+
+    const nextIndex = this.ingredientSequence.length;
+    const nextKey = this.currentRecipe.ingredients[nextIndex];
+    if (!nextKey) return;
+
+    const card = this.ingredientCards.find(c => c.key === nextKey);
+    if (!card) return;
+
+    const ring = this.add.graphics().setDepth(15);
+    ring.lineStyle(3, 0xe8a85a, 0.95);
+    ring.strokeRoundedRect(-card.cardW / 2 - 4, -card.cardH / 2 - 4, card.cardW + 8, card.cardH + 8, 16);
+    ring.setPosition(card.x, card.y);
+
+    this.tweens.add({
+      targets: ring,
+      scale: { from: 0.96, to: 1.1 },
+      alpha: { from: 1, to: 0.15 },
+      duration: 380,
+      yoyo: true,
+      repeat: 2,
+      ease: 'Sine.easeInOut',
+      onComplete: () => {
+        ring.destroy();
+      }
+    });
+
+    const baseScale = card.sprite.getData('originalScale');
+    this.tweens.add({
+      targets: card.sprite,
+      scale: baseScale * 1.2,
+      duration: 220,
+      yoyo: true,
+      repeat: 1,
+      ease: 'Back.easeOut'
+    });
+  }
+
   createBrewingEffect() {
     const bubbleEmitter = this.add.particles(
-      this.cauldron.x, 
-      this.cauldron.y - 30, 
-      'bubble', 
+      this.cauldron.x,
+      this.cauldron.y - 25,
+      'bubble',
       {
         speed: { min: 20, max: 60 },
-        scale: { 
-          start: 0.1 * this.cauldron.scaleX, 
-          end: 0.4 * this.cauldron.scaleX 
+        scale: {
+          start: 0.1 * this.cauldron.scaleX,
+          end: 0.35 * this.cauldron.scaleX
         },
-        alpha: { start: 1, end: 0 },
-        lifespan: 1500,
+        alpha: { start: 0.9, end: 0 },
+        lifespan: 1200,
         quantity: 5,
         blendMode: 'ADD'
       }
     );
-    
+
     const sparkEmitter = this.add.particles(this.cauldron.x, this.cauldron.y, 'spark', {
-      speed: { min: 50, max: 150 },
-      scale: { 
-        start: 0.2 * this.cauldron.scaleX, 
-        end: 0 
+      speed: { min: 45, max: 130 },
+      scale: {
+        start: 0.2 * this.cauldron.scaleX,
+        end: 0
       },
       alpha: { start: 1, end: 0 },
-      lifespan: 800,
+      lifespan: 700,
       quantity: 8,
-      tint: [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff]
+      tint: [0x2dd4bf, 0xe8a85a, 0xf3c98b, 0x14b8a6]
     });
-    
+
     this.particleEmitters.push(bubbleEmitter, sparkEmitter);
-    
-    this.time.delayedCall(1500, () => {
+
+    this.time.delayedCall(1200, () => {
       bubbleEmitter.destroy();
       sparkEmitter.destroy();
-      this.particleEmitters = this.particleEmitters.filter(e => 
-        e !== bubbleEmitter && e !== sparkEmitter
+      this.particleEmitters = this.particleEmitters.filter(
+        e => e !== bubbleEmitter && e !== sparkEmitter
       );
     });
   }
 
   updateCauldronState() {
-    if (!this.currentRecipe) return;
-    
+    if (!this.currentRecipe || !this.cauldronGlow) return;
+
+    this.tweens.killTweensOf(this.cauldronGlow);
+
+    if (this.ingredientSequence.length === 0) {
+      this.cauldronGlow.setAlpha(0);
+      this.cauldronGlow.setScale(this.cauldron.scaleX);
+      return;
+    }
+
     const progress = this.ingredientSequence.length / this.currentRecipe.ingredients.length;
-    this.cauldronGlow.setAlpha(progress * 0.9);
-    
-    const recipeColor = Phaser.Display.Color.HexStringToColor(this.currentRecipe.color);
+    this.cauldronGlow.setAlpha(Math.min(0.9, progress * 0.9));
+
+    const recipeColor = Phaser.Display.Color.HexStringToColor(this.currentRecipe.color || '#2dd4bf');
     this.cauldronGlow.setTint(recipeColor.color);
-    
+
     this.tweens.add({
       targets: this.cauldronGlow,
       scaleX: this.cauldron.scaleX * 0.95,
       scaleY: this.cauldron.scaleY * 0.95,
-      duration: 1000,
+      duration: 900,
       yoyo: true,
       repeat: -1,
       ease: 'Sine.easeInOut'
@@ -662,12 +838,17 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   checkRecipeCompletion() {
-    if (this.isGameComplete) return;
-    
-    const isCorrect = this.ingredientSequence.every((ingredient, index) => 
-      ingredient === this.currentRecipe.ingredients[index]
-    );
-    
+    if (this.isGameComplete || !this.currentRecipe) {
+      this.isResolving = false;
+      return;
+    }
+
+    const isCorrect =
+      this.ingredientSequence.length === this.currentRecipe.ingredients.length &&
+      this.ingredientSequence.every(
+        (ingredient, index) => ingredient === this.currentRecipe.ingredients[index]
+      );
+
     if (isCorrect) {
       this.completePotion();
     } else {
@@ -675,45 +856,82 @@ export default class MainGameScene extends Phaser.Scene {
     }
   }
 
+  serializeCompletedRecipes() {
+    const out = { 1: [], 2: [], 3: [], 4: [] };
+    for (let lvl = 1; lvl <= 4; lvl++) {
+      const set = this.completedRecipes.get(lvl);
+      if (set) {
+        out[lvl] = Array.from(set);
+      }
+    }
+    return out;
+  }
+
   completePotion() {
-    if (this.isGameComplete) return;
-    
+    if (this.isGameComplete || !this.currentRecipe) return;
+
     this.isBrewingComplete = true;
-    
-    if (this.currentRecipe && this.gameState) {
-      const completedInLevel = this.completedRecipes.get(this.gameState.currentLevel) || new Set();
-      completedInLevel.add(this.currentRecipe.name);
-      this.completedRecipes.set(this.gameState.currentLevel, completedInLevel);
-    }
-    
+    this.isResolving = true;
+
+    const currentLevel = this.gameState?.currentLevel || 1;
+    const completedInLevel = this.completedRecipes.get(currentLevel) || new Set();
+    completedInLevel.add(this.currentRecipe.name);
+    this.completedRecipes.set(currentLevel, completedInLevel);
+
     this.createSuccessEffect();
-    
+
     if (this.onParticleEffect) {
-      this.onParticleEffect();
+      this.onParticleEffect('success');
     }
-    
+
     if (this.sounds?.success_sound) {
       this.sounds.success_sound.play();
     }
-    
+
+    const recipesInLevel = RECIPES[currentLevel] || [];
+    const allLevelRecipesDone = completedInLevel.size >= recipesInLevel.length;
+    const isFinalVictory = currentLevel === 4 && allLevelRecipesDone;
+    let didLevelUp = false;
+
     if (this.setGameState && this.gameState) {
-      const newScore = this.gameState.score + this.currentRecipe.points;
-      const currentLevelReq = LEVEL_REQUIREMENTS[this.gameState.currentLevel];
-      const shouldLevelUp = newScore >= currentLevelReq.target && this.gameState.currentLevel < 4;
-      
-      this.setGameState(prev => ({
-        ...prev,
-        score: newScore,
-        currentLevel: shouldLevelUp ? prev.currentLevel + 1 : prev.currentLevel
-      }));
+      const earnedPoints = this.currentRecipe.points;
+      const recipeName = this.currentRecipe.name;
+      const newScore = (this.gameState.score || 0) + earnedPoints;
+      const currentLevelReq = LEVEL_REQUIREMENTS[currentLevel];
+      const shouldLevelUp =
+        currentLevel < 4 && (allLevelRecipesDone || newScore >= currentLevelReq.target);
+      didLevelUp = shouldLevelUp;
+      const completedObj = this.serializeCompletedRecipes();
+
+      this.setGameState(prev => {
+        const nextStreak = (prev.streak || 0) + 1;
+        const nextBest = Math.max(prev.bestStreak || 0, nextStreak);
+        return {
+          ...prev,
+          score: (prev.score || 0) + earnedPoints,
+          streak: nextStreak,
+          bestStreak: nextBest,
+          potionsBrewed: (prev.potionsBrewed || 0) + 1,
+          completedRecipes: completedObj,
+          brewingSequence: [...this.ingredientSequence],
+          currentLevel: shouldLevelUp ? prev.currentLevel + 1 : prev.currentLevel,
+          lastEvent: {
+            type: 'success',
+            recipe: recipeName,
+            points: earnedPoints,
+            streak: nextStreak,
+            timestamp: Date.now()
+          }
+        };
+      });
     }
-    
-    if (this.checkGameCompletion()) {
-      this.time.delayedCall(3000, () => {
+
+    if (isFinalVictory || this.checkGameCompletion()) {
+      this.time.delayedCall(1500, () => {
         this.endGame();
       });
-    } else {
-      this.time.delayedCall(3000, () => {
+    } else if (!didLevelUp) {
+      this.time.delayedCall(1200, () => {
         this.nextPotion();
       });
     }
@@ -726,67 +944,47 @@ export default class MainGameScene extends Phaser.Scene {
 
   createSuccessEffect() {
     const explosionEmitter = this.add.particles(this.cauldron.x, this.cauldron.y, 'star_particle', {
-      speed: { min: 100, max: 300 },
-      scale: { 
-        start: 0.3 * this.cauldron.scaleX, 
-        end: 0 
+      speed: { min: 100, max: 280 },
+      scale: {
+        start: 0.3 * this.cauldron.scaleX,
+        end: 0
       },
       alpha: { start: 1, end: 0 },
-      lifespan: 2000,
-      quantity: 30,
-      tint: [0xffd700, 0xff6b6b, 0x4ecdc4, 0x45b7d1, 0xf9ca24],
+      lifespan: 1400,
+      quantity: 28,
+      tint: [0x2dd4bf, 0xe8a85a, 0xf3c98b, 0x14b8a6],
       blendMode: 'ADD'
     });
-    
+
     this.particleEmitters.push(explosionEmitter);
-    
-    const successText = this.add.text(this.cameras.main.width / 2, 200, '🏆 PERFECT BREW!', {
-      fontSize: '36px',
-      fill: '#ffd700',
-      stroke: '#000000',
-      strokeThickness: 3,
-      shadow: {
-        offsetX: 2,
-        offsetY: 2,
-        color: '#000000',
-        blur: 5,
-        fill: true
+
+    const pointsText = this.add.text(
+      this.cauldron.x,
+      this.cauldron.y - this.SIZES.CAULDRON.height * 0.48,
+      `+${this.currentRecipe.points}`,
+      {
+        fontSize: '26px',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontStyle: '700',
+        color: '#2dd4bf',
+        stroke: '#031014',
+        strokeThickness: 3
       }
-    }).setOrigin(0.5).setAlpha(0);
-    
-    this.tweens.add({
-      targets: successText,
-      alpha: 1,
-      scale: { from: 0.5, to: 1.2 },
-      duration: 500,
-      ease: 'Back.easeOut',
-      yoyo: true,
-      repeat: 1,
-      onComplete: () => {
-        successText.destroy();
-      }
-    });
-    
-    const pointsText = this.add.text(this.cameras.main.width / 2, 250, `+${this.currentRecipe.points} Points!`, {
-      fontSize: '24px',
-      fill: '#00ff00',
-      stroke: '#000000',
-      strokeThickness: 2
-    }).setOrigin(0.5);
-    
+    ).setOrigin(0.5).setDepth(30);
+
     this.tweens.add({
       targets: pointsText,
-      y: 200,
+      y: pointsText.y - 45,
       alpha: { from: 1, to: 0 },
-      scale: { from: 1, to: 1.5 },
-      duration: 2000,
+      scale: { from: 0.9, to: 1.3 },
+      duration: 1200,
       ease: 'Power2',
       onComplete: () => {
         pointsText.destroy();
       }
     });
-    
-    this.time.delayedCall(2500, () => {
+
+    this.time.delayedCall(1500, () => {
       explosionEmitter.destroy();
       this.particleEmitters = this.particleEmitters.filter(e => e !== explosionEmitter);
     });
@@ -794,45 +992,70 @@ export default class MainGameScene extends Phaser.Scene {
 
   failPotion() {
     if (this.isGameComplete) return;
-    
+
+    this.isResolving = true;
+
+    if (this.setGameState) {
+      const recipeName = this.currentRecipe?.name;
+      this.setGameState(prev => ({
+        ...prev,
+        streak: 0,
+        failedBrews: (prev.failedBrews || 0) + 1,
+        brewingSequence: [],
+        lastEvent: {
+          type: 'fail',
+          recipe: recipeName,
+          timestamp: Date.now()
+        }
+      }));
+    }
+
     const smokeEmitter = this.add.particles(this.cauldron.x, this.cauldron.y - 20, 'bubble', {
       speed: { min: 30, max: 80 },
-      scale: { 
-        start: 0.3 * this.cauldron.scaleX, 
-        end: 0.8 * this.cauldron.scaleX 
+      scale: {
+        start: 0.25 * this.cauldron.scaleX,
+        end: 0.7 * this.cauldron.scaleX
       },
-      alpha: { start: 0.8, end: 0 },
-      lifespan: 2000,
-      quantity: 15,
-      tint: 0x666666
+      alpha: { start: 0.7, end: 0 },
+      lifespan: 1000,
+      quantity: 14,
+      tint: 0x64748b
     });
-    
+
     this.particleEmitters.push(smokeEmitter);
-    
+
     if (this.sounds?.fail_sound) {
       this.sounds.fail_sound.play();
     }
-    
-    const failText = this.add.text(this.cameras.main.width / 2, 200, '💥 Recipe Failed!', {
-      fontSize: '28px',
-      fill: '#ff0000',
-      stroke: '#000000',
-      strokeThickness: 2
-    }).setOrigin(0.5);
-    
-    this.cameras.main.shake(500, 0.02);
-    
+
+    const failText = this.add.text(
+      this.cauldron.x,
+      this.cauldron.y - this.SIZES.CAULDRON.height * 0.48,
+      'Wrong Sequence!',
+      {
+        fontSize: '20px',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontStyle: '700',
+        color: '#fb7185',
+        stroke: '#031014',
+        strokeThickness: 3
+      }
+    ).setOrigin(0.5).setDepth(30);
+
+    this.cameras.main.shake(350, 0.012);
+
     this.tweens.add({
       targets: failText,
+      y: failText.y - 28,
       alpha: { from: 1, to: 0 },
-      scale: { from: 1, to: 0.5 },
-      duration: 2000,
+      duration: 950,
+      ease: 'Power2',
       onComplete: () => {
         failText.destroy();
       }
     });
-    
-    this.time.delayedCall(2000, () => {
+
+    this.time.delayedCall(950, () => {
       smokeEmitter.destroy();
       this.particleEmitters = this.particleEmitters.filter(e => e !== smokeEmitter);
       this.resetCauldron();
@@ -841,14 +1064,24 @@ export default class MainGameScene extends Phaser.Scene {
 
   resetCauldron() {
     if (this.isGameComplete) return;
-    
+
     this.ingredientSequence = [];
-    this.cauldronGlow.setAlpha(0);
     this.isBrewingComplete = false;
-    
-    this.tweens.killTweensOf(this.cauldronGlow);
-    this.cauldronGlow.setScale(this.cauldron.scaleX);
-    
+    this.isResolving = false;
+
+    if (this.cauldronGlow && this.cauldron) {
+      this.tweens.killTweensOf(this.cauldronGlow);
+      this.cauldronGlow.setAlpha(0);
+      this.cauldronGlow.setScale(this.cauldron.scaleX);
+    }
+
+    if (this.setGameState) {
+      this.setGameState(prev => ({
+        ...prev,
+        brewingSequence: []
+      }));
+    }
+
     this.setupCurrentRecipe();
   }
 
@@ -859,33 +1092,41 @@ export default class MainGameScene extends Phaser.Scene {
 
   handleLevelChange() {
     if (this.isGameComplete) return;
-    
+
     this.resetCauldron();
     this.handleResize();
-    this.setupIngredientPanels();
-    
-    const levelUpText = this.add.text(this.cameras.main.width / 2, this.cameras.main.height / 2, 
-      `🎉 LEVEL ${this.gameState.currentLevel}! 🎉\n${LEVEL_REQUIREMENTS[this.gameState.currentLevel].title}`, {
-      fontSize: '32px',
-      fill: '#ffd700',
-      stroke: '#000000',
-      strokeThickness: 3,
-      align: 'center'
-    }).setOrigin(0.5).setAlpha(0);
-    
+
+    const level = this.gameState?.currentLevel || 1;
+    const title = LEVEL_REQUIREMENTS[level]?.title || '';
+
+    const levelUpText = this.add.text(
+      this.cameras.main.width / 2,
+      this.cauldron.y - 20,
+      `LEVEL ${level}\n${title}`,
+      {
+        fontSize: '28px',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontStyle: '700',
+        color: '#f3c98b',
+        stroke: '#031014',
+        strokeThickness: 4,
+        align: 'center'
+      }
+    ).setOrigin(0.5).setAlpha(0).setDepth(35);
+
     this.tweens.add({
       targets: levelUpText,
       alpha: 1,
-      scale: { from: 0.3, to: 1 },
-      duration: 1000,
+      scale: { from: 0.5, to: 1 },
+      duration: 600,
       ease: 'Back.easeOut',
       onComplete: () => {
-        this.time.delayedCall(2000, () => {
+        this.time.delayedCall(1400, () => {
           this.tweens.add({
             targets: levelUpText,
             alpha: 0,
-            scale: 0.5,
-            duration: 500,
+            scale: 0.8,
+            duration: 400,
             onComplete: () => levelUpText.destroy()
           });
         });
@@ -894,168 +1135,74 @@ export default class MainGameScene extends Phaser.Scene {
   }
 
   handleResize() {
-    const width = this.cameras.main.width;
-    const height = this.cameras.main.height;
-    
-    if (width < 768) {
-      this.SIZES.INGREDIENT = { width: 50, height: 50 };
-      this.SIZES.CAULDRON = { width: 150, height: 150 };
-      this.SIZES.PANEL_SPACING = 90;
-    } else if (width < 1024) {
-      this.SIZES.INGREDIENT = { width: 55, height: 55 };
-      this.SIZES.CAULDRON = { width: 175, height: 175 };
-      this.SIZES.PANEL_SPACING = 100;
-    } else {
-      this.SIZES.INGREDIENT = { width: 60, height: 60 };
-      this.SIZES.CAULDRON = { width: 200, height: 200 };
-      this.SIZES.PANEL_SPACING = 120;
+    if (this.isGameComplete) return;
+
+    const { cauldronX, cauldronY, cauldronSize } = this.getLayoutMetrics();
+    this.SIZES.CAULDRON = { width: cauldronSize, height: cauldronSize };
+
+    if (this.cauldron) {
+      this.cauldron.setPosition(cauldronX, cauldronY);
+      this.smartScale(this.cauldron, 'cauldron');
     }
-    
-    if (!this.isGameComplete) {
-      this.setupIngredientPanels();
-      if (this.cauldron) {
-        this.smartScale(this.cauldron, 'cauldron');
-        this.cauldronGlow.setScale(this.cauldron.scaleX);
+
+    if (this.cauldronGlow && this.cauldron) {
+      this.cauldronGlow.setPosition(cauldronX, cauldronY);
+      this.cauldronGlow.setScale(this.cauldron.scaleX);
+    }
+
+    if (this.cauldronDropZone) {
+      const dropSize = Math.round(cauldronSize * 1.15);
+      this.cauldronDropZone.setPosition(cauldronX, cauldronY);
+      this.cauldronDropZone.setSize(dropSize, dropSize);
+      if (this.cauldronDropZone.input?.hitArea?.setTo) {
+        this.cauldronDropZone.input.hitArea.setTo(-dropSize / 2, -dropSize / 2, dropSize, dropSize);
       }
     }
+
+    if (this.dropZoneGraphics) {
+      this.dropZoneGraphics.setPosition(cauldronX, cauldronY);
+    }
+
+    this.setupIngredientPanels();
   }
 
   endGame() {
+    if (this.isGameComplete) return;
+
     this.isGameComplete = true;
+    this.isResolving = false;
     this.input.enabled = false;
-    
+
     this.particleEmitters.forEach(emitter => {
       if (emitter && emitter.destroy) {
         emitter.destroy();
       }
     });
     this.particleEmitters = [];
-    
+
     if (this.sounds?.victory_sound) {
       this.sounds.victory_sound.play();
     }
-    
-    const grandFinaleEmitter = this.add.particles(this.cameras.main.width / 2, this.cameras.main.height / 2, 'star_particle', {
-      speed: { min: 200, max: 400 },
-      scale: { start: 0.8, end: 0 },
-      alpha: { start: 1, end: 0 },
-      lifespan: 3000,
-      quantity: 50,
-      tint: [0xffd700, 0xff6b6b, 0x4ecdc4, 0x45b7d1, 0xf9ca24, 0xff8000, 0x9400d3],
-      blendMode: 'ADD'
-    });
-    
-    const overlay = this.add.rectangle(
-      this.cameras.main.width / 2, 
-      this.cameras.main.height / 2, 
-      this.cameras.main.width, 
-      this.cameras.main.height, 
-      0x000000, 
-      0.8
-    ).setOrigin(0.5);
-    
-    const victoryContainer = this.add.container(this.cameras.main.width / 2, this.cameras.main.height / 2);
-    
-    const victoryBg = this.add.rectangle(0, 0, 600, 400, 0x1a1a2e, 0.95)
-      .setStrokeStyle(4, 0xffd700);
-    
-    const victoryTitle = this.add.text(0, -120, '🏆 CONGRATULATIONS! 🏆', {
-      fontSize: '42px',
-      fontFamily: 'Georgia, serif',
-      fill: '#ffd700',
-      stroke: '#000000',
-      strokeThickness: 4,
-      align: 'center'
-    }).setOrigin(0.5);
-    
-    const victorySubtitle = this.add.text(0, -60, 'Master Potioneer Achieved!', {
-      fontSize: '28px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#ffffff',
-      stroke: '#000000',
-      strokeThickness: 2,
-      align: 'center'
-    }).setOrigin(0.5);
-    
-    const achievementText = this.add.text(0, -10, 
-      'You have successfully brewed all magical potions\nand mastered the ancient art of alchemy!', {
-      fontSize: '18px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#cccccc',
-      align: 'center',
-      lineSpacing: 8
-    }).setOrigin(0.5);
-    
-    const finalScore = this.add.text(0, 40, `Final Score: ${this.gameState?.score || 0}`, {
-      fontSize: '24px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#00ff00',
-      stroke: '#000000',
-      strokeThickness: 2,
-      align: 'center'
-    }).setOrigin(0.5);
-    
-    const restartButton = this.add.text(-80, 120, '🔄 Play Again', {
-      fontSize: '20px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#ffffff',
-      backgroundColor: '#4a90e2',
-      padding: { x: 20, y: 10 },
-      align: 'center'
-    }).setOrigin(0.5)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => {
-        restartButton.setStyle({ backgroundColor: '#357abd' });
-      })
-      .on('pointerout', () => {
-        restartButton.setStyle({ backgroundColor: '#4a90e2' });
-      })
-      .on('pointerdown', () => {
-        this.restartGame();
-      });
 
-    const quitButton = this.add.text(80, 120, '🚪 Quit', {
-      fontSize: '20px',
-      fontFamily: 'Arial, sans-serif',
-      fill: '#ffffff',
-      backgroundColor: '#dc3545',
-      padding: { x: 20, y: 10 },
-      align: 'center'
-    }).setOrigin(0.5)
-      .setInteractive({ useHandCursor: true })
-      .on('pointerover', () => {
-        quitButton.setStyle({ backgroundColor: '#c82333' });
-      })
-      .on('pointerout', () => {
-        quitButton.setStyle({ backgroundColor: '#dc3545' });
-      })
-      .on('pointerdown', () => {
-        this.quitGame();
-      });
-    
-    victoryContainer.add([
-      victoryBg, 
-      victoryTitle, 
-      victorySubtitle, 
-      achievementText, 
-      finalScore, 
-      restartButton,
-      quitButton
-    ]);
-    
-    victoryContainer.setScale(0).setAlpha(0);
-    this.tweens.add({
-      targets: victoryContainer,
-      scale: 1,
-      alpha: 1,
-      duration: 1000,
-      ease: 'Back.easeOut'
-    });
-    
-    this.time.delayedCall(5000, () => {
+    const grandFinaleEmitter = this.add.particles(
+      this.cameras.main.width / 2,
+      this.cameras.main.height / 2,
+      'star_particle',
+      {
+        speed: { min: 180, max: 380 },
+        scale: { start: 0.7, end: 0 },
+        alpha: { start: 1, end: 0 },
+        lifespan: 2500,
+        quantity: 45,
+        tint: [0x2dd4bf, 0xe8a85a, 0xf3c98b, 0x14b8a6, 0x38bdf8],
+        blendMode: 'ADD'
+      }
+    );
+
+    this.time.delayedCall(3000, () => {
       grandFinaleEmitter.destroy();
     });
-    
+
     if (this.setGameState) {
       this.setGameState(prev => ({
         ...prev,
@@ -1066,24 +1213,46 @@ export default class MainGameScene extends Phaser.Scene {
 
   restartGame() {
     this.isGameComplete = false;
+    this.isResolving = false;
+    this.isBrewingComplete = false;
     this.completedRecipes.clear();
     this.initializeRecipeTracking();
     this.currentRecipe = null;
     this.ingredientSequence = [];
-    this.isBrewingComplete = false;
-    
+    this.availableIngredients = [];
+    this.ingredientCards = [];
+
     this.input.enabled = true;
-    
-    if (this.setGameState) {
-      this.setGameState({
-        currentLevel: 1,
-        score: 0,
-        currentRecipe: null,
-        brewingSequence: [],
-        gamePhase: 'playing'
-      });
+
+    if (this.scene.isPaused()) {
+      this.scene.resume();
     }
-    
+
+    const resetState = {
+      ...(this.gameState || {}),
+      currentLevel: 1,
+      score: 0,
+      streak: 0,
+      bestStreak: this.gameState?.bestStreak || 0,
+      potionsBrewed: 0,
+      failedBrews: 0,
+      currentRecipe: null,
+      brewingSequence: [],
+      completedRecipes: { 1: [], 2: [], 3: [], 4: [] },
+      gamePhase: 'playing',
+      showQuitModal: false,
+      lastEvent: null
+    };
+    this.gameState = resetState;
+
+    if (this.setGameState) {
+      this.setGameState(prev => ({
+        ...prev,
+        ...resetState,
+        bestStreak: prev?.bestStreak || 0
+      }));
+    }
+
     this.scene.restart();
   }
 
@@ -1099,26 +1268,25 @@ export default class MainGameScene extends Phaser.Scene {
       fail_sound: this.sound.add('fail_sound', { volume: 0.3 }),
       victory_sound: this.sound.add('victory_sound', { volume: 0.5 })
     };
+    this.sound.mute = Boolean(this.gameState?.isMuted);
   }
 
   setupInputHandlers() {
     this.input.keyboard.on('keydown-R', () => {
-      if (!this.isGameComplete) {
+      if (!this.isGameComplete && this.gameState?.gamePhase === 'playing') {
         this.resetCauldron();
       }
     });
-    
-    this.input.keyboard.on('keydown-SPACE', () => {
-      if (this.ingredientSequence.length > 0 && !this.isBrewingComplete && !this.isGameComplete) {
-        this.resetCauldron();
+
+    this.input.keyboard.on('keydown-Z', () => {
+      if (!this.isGameComplete && this.gameState?.gamePhase === 'playing') {
+        this.undoLast();
       }
     });
-    
-    this.input.keyboard.on('keydown-ESC', () => {
-      if (this.isGameComplete) {
-        this.restartGame();
-      } else {
-        this.showQuitConfirmation();
+
+    this.input.keyboard.on('keydown-H', () => {
+      if (!this.isGameComplete && this.gameState?.gamePhase === 'playing') {
+        this.highlightHint();
       }
     });
 
@@ -1127,21 +1295,32 @@ export default class MainGameScene extends Phaser.Scene {
         this.togglePause();
       }
     });
+
+    this.input.keyboard.on('keydown-ESC', () => {
+      if (!this.isGameComplete && this.setGameState) {
+        this.setGameState(prev => ({
+          ...prev,
+          showQuitModal: !prev.showQuitModal
+        }));
+      }
+    });
   }
 
-  update() {
-  }
+  update() {}
 
   destroy() {
+    if (this.dropZoneTween) {
+      this.dropZoneTween.stop();
+      this.dropZoneTween = null;
+    }
+
     this.particleEmitters.forEach(emitter => {
       if (emitter && emitter.destroy) {
         emitter.destroy();
       }
     });
     this.particleEmitters = [];
-    
+
     this.tweens.killAll();
-    
-    super.destroy();
   }
 }

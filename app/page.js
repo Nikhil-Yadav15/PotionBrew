@@ -1,46 +1,139 @@
 'use client';
-import { useState } from 'react';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Canvas } from '@react-three/fiber';
-import { motion, AnimatePresence } from 'framer-motion';
+import { AnimatePresence } from 'framer-motion';
 import PhaserGame from '@/components/potion_brew/game/PhaserGame';
 import MagicalBackground from '@/components/potion_brew/3d/Background';
 import GameUI from '@/components/potion_brew/game/GameUI';
+import MainMenu from '@/components/potion_brew/ui/MainMenu';
 import { ParticleOverlay } from '@/components/potion_brew/effects/ParticleSystem';
 
+const STATS_STORAGE_KEY = 'potionbrew_stats';
+
+const INITIAL_GAME_STATE = {
+  currentLevel: 1,
+  score: 0,
+  streak: 0,
+  bestStreak: 0,
+  potionsBrewed: 0,
+  failedBrews: 0,
+  currentRecipe: null,
+  brewingSequence: [],
+  completedRecipes: { 1: [], 2: [], 3: [], 4: [] },
+  gamePhase: 'menu',
+  isMuted: false,
+  showQuitModal: false,
+  lastEvent: null,
+};
+
 export default function PotionBrewingGame() {
-  const [gameState, setGameState] = useState({
-    currentLevel: 1,
-    score: 0,
-    currentRecipe: null,
-    brewingSequence: [],
-    gamePhase: 'menu'
+  const [gameState, setGameState] = useState(INITIAL_GAME_STATE);
+  const [stats, setStats] = useState({ highScore: 0, bestStreak: 0 });
+  const [particleEffect, setParticleEffect] = useState({
+    active: false,
+    type: 'success',
   });
 
-  const [showParticles, setShowParticles] = useState(false);
+  const actionsRef = useRef({});
+
+  // Load persisted stats on mount
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STATS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        setStats({
+          highScore: Number(parsed.highScore) || 0,
+          bestStreak: Number(parsed.bestStreak) || 0,
+        });
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  // Persist highScore & bestStreak whenever gameState improves
+  useEffect(() => {
+    setStats((prev) => {
+      const nextHighScore = Math.max(prev.highScore, gameState.score || 0);
+      const nextBestStreak = Math.max(prev.bestStreak, gameState.bestStreak || 0);
+
+      if (nextHighScore === prev.highScore && nextBestStreak === prev.bestStreak) {
+        return prev;
+      }
+
+      const updated = {
+        highScore: nextHighScore,
+        bestStreak: nextBestStreak,
+      };
+
+      try {
+        window.localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(updated));
+      } catch {
+        // Ignore storage errors
+      }
+
+      return updated;
+    });
+  }, [gameState.score, gameState.bestStreak]);
+
+  const triggerParticles = useCallback((type = 'success') => {
+    setParticleEffect({ active: true, type });
+  }, []);
+
+  const handleStartGame = useCallback(() => {
+    setGameState((prev) => ({
+      ...INITIAL_GAME_STATE,
+      isMuted: prev.isMuted,
+      gamePhase: 'playing',
+    }));
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setGameState((prev) => ({ ...prev, isMuted: !prev.isMuted }));
+  }, []);
+
+  const isWorkshopMounted =
+    gameState.gamePhase === 'playing' ||
+    gameState.gamePhase === 'paused' ||
+    gameState.gamePhase === 'completed';
 
   return (
-    <div className="relative w-full h-screen overflow-hidden bg-gradient-to-b from-purple-900 via-blue-900 to-black">
+    <div className="relative w-full h-screen overflow-hidden bg-[#020c10]">
       <div className="absolute inset-0 z-0">
         <Canvas camera={{ position: [0, 0, 5], fov: 75 }}>
-          <MagicalBackground />
+          <MagicalBackground
+            activeColor={gameState.currentRecipe?.color || '#2dd4bf'}
+            gamePhase={gameState.gamePhase}
+          />
         </Canvas>
       </div>
 
       <div className="relative z-10 w-full h-full">
         <AnimatePresence mode="wait">
           {gameState.gamePhase === 'menu' && (
-            <MainMenu 
-              onStartGame={() => setGameState(prev => ({ ...prev, gamePhase: 'playing' }))}
+            <MainMenu
+              key="main-menu"
+              onStartGame={handleStartGame}
+              stats={stats}
+              isMuted={gameState.isMuted}
+              onToggleMute={handleToggleMute}
             />
           )}
-          
-          {gameState.gamePhase === 'playing' && (
-            <div className="w-full h-full">
-              <GameUI gameState={gameState} setGameState={setGameState} />
-              <PhaserGame 
-                gameState={gameState} 
+
+          {isWorkshopMounted && (
+            <div key="workshop" className="relative w-full h-full">
+              <PhaserGame
+                gameState={gameState}
                 setGameState={setGameState}
-                onParticleEffect={() => setShowParticles(true)}
+                onParticleEffect={triggerParticles}
+                actionsRef={actionsRef}
+              />
+              <GameUI
+                gameState={gameState}
+                setGameState={setGameState}
+                actionsRef={actionsRef}
               />
             </div>
           )}
@@ -48,41 +141,15 @@ export default function PotionBrewingGame() {
       </div>
 
       <AnimatePresence>
-        {showParticles && (
-          <ParticleOverlay onComplete={() => setShowParticles(false)} />
+        {particleEffect.active && (
+          <ParticleOverlay
+            effectType={particleEffect.type}
+            onComplete={() =>
+              setParticleEffect((prev) => ({ ...prev, active: false }))
+            }
+          />
         )}
       </AnimatePresence>
     </div>
-  );
-}
-
-function MainMenu({ onStartGame }) {
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 50 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -50 }}
-      className="flex flex-col items-center justify-center h-full text-white"
-    >
-      <motion.h1 
-        className="text-6xl font-bold mb-8 text-transparent bg-clip-text bg-gradient-to-r from-yellow-400 to-orange-500"
-        animate={{ scale: [1, 1.05, 1] }}
-        transition={{ duration: 2, repeat: Infinity }}
-      >
-        Potion Master
-      </motion.h1>
-      <motion.p className="text-xl mb-12 text-center max-w-2xl">
-        Enter the magical world of potion brewing. Master the ancient arts of alchemy 
-        and progress from Apprentice to Master Potioneer!
-      </motion.p>
-      <motion.button
-        onClick={onStartGame}
-        className="px-8 py-4 bg-gradient-to-r from-purple-600 to-blue-600 rounded-lg text-xl font-semibold hover:from-purple-700 hover:to-blue-700 transition-all duration-300"
-        whileHover={{ scale: 1.05 }}
-        whileTap={{ scale: 0.95 }}
-      >
-        Begin Your Journey
-      </motion.button>
-    </motion.div>
   );
 }
